@@ -6,13 +6,36 @@
 //! `query.rs` doesn't grow a case per tool.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tab_core::Candidate;
 
 use crate::{cargo_ctx, compose_ctx, go_ctx, make_ctx, python_ctx, scripts};
+
+/// Walk up from `cwd` looking for the first directory containing any of
+/// `names` as a file; returns that file's path. Stops at the filesystem root
+/// or after a `.git` directory (repo boundary, itself still checked), capped
+/// at 16 levels to bound stat cost. Mirrors how cargo, go, npm/pnpm, poetry,
+/// uv, and docker compose resolve their manifests from subdirectories.
+pub(crate) fn find_up(cwd: &str, names: &[&str]) -> Option<PathBuf> {
+    let mut current: Option<&Path> = Some(Path::new(cwd));
+    for _ in 0..16 {
+        let dir = current?;
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if dir.join(".git").exists() {
+            return None;
+        }
+        current = dir.parent();
+    }
+    None
+}
 
 pub struct CwdContext {
     pub pm: scripts::Project,
@@ -69,6 +92,15 @@ impl CwdContext {
         if let Ok(mut cache) = cache().lock() {
             if cache.len() >= CACHE_CAP {
                 cache.retain(|_, (t, _)| now.duration_since(*t) < CACHE_TTL);
+            }
+            if cache.len() >= CACHE_CAP {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, (t, _))| *t)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
             }
             cache.insert(key, (now, Arc::clone(&ctx)));
         }
@@ -181,6 +213,51 @@ mod tests {
             matches!(&after.pm, scripts::Project::Scripts(s) if s.iter().any(|n| n == "dev")),
             "post-TTL re-detect must observe the new package.json"
         );
+    }
+
+    #[test]
+    fn subdir_of_node_project_keeps_pm_history() {
+        // pnpm/npm resolve package.json walking up, so history must survive
+        // from a nested directory of the project.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        let nested = dir.path().join("src/components");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let ctx = CwdContext::detect(nested.to_str().unwrap());
+        let kept = ctx.filter_history(vec![c("pnpm dev"), c("cargo build")]);
+        let texts: Vec<&str> = kept.iter().map(|c| c.text.as_str()).collect();
+        assert!(texts.contains(&"pnpm dev"));
+        assert!(!texts.contains(&"cargo build"));
+    }
+
+    #[test]
+    fn find_up_stops_at_git_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        let repo = dir.path().join("unrelated-repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let nested = repo.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        // The package.json above the .git boundary must not leak in.
+        assert!(find_up(nested.to_str().unwrap(), &["package.json"]).is_none());
+    }
+
+    #[test]
+    fn subdir_of_compose_project_keeps_compose_history() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("compose.yaml"), "services:\n").unwrap();
+        let nested = dir.path().join("services/api");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let ctx = CwdContext::detect(nested.to_str().unwrap());
+        let kept = ctx.filter_history(vec![c("docker compose up -d")]);
+        assert_eq!(kept.len(), 1);
     }
 
     #[test]

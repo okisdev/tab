@@ -4,9 +4,9 @@
 //! globally-valid subcommands (`go env`, `go version`, `go install pkg@ver`,
 //! `go mod init`, …) regardless of cwd.
 
-use std::path::Path;
-
 use tab_core::Candidate;
+
+use crate::context::find_up;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Project {
@@ -14,20 +14,12 @@ pub enum Project {
     Go,
 }
 
-/// Walk up for `go.mod`, capped at 16 levels. Stop at `.git` (repo boundary).
 pub fn detect(cwd: &str) -> Project {
-    let mut current: Option<&Path> = Some(Path::new(cwd));
-    for _ in 0..16 {
-        let Some(dir) = current else { break };
-        if dir.join("go.mod").is_file() {
-            return Project::Go;
-        }
-        if dir.join(".git").exists() {
-            break;
-        }
-        current = dir.parent();
+    if find_up(cwd, &["go.mod", "go.work"]).is_some() {
+        Project::Go
+    } else {
+        Project::NotGo
     }
-    Project::NotGo
 }
 
 const GO_ANYWHERE_VERBS: &[&str] = &[
@@ -69,11 +61,21 @@ fn is_module_required_go(cmd: &str) -> bool {
     let Some(verb) = verb else {
         return false; // bare `go` — harmless, keep
     };
+    // Global flags (`go -C dir test`) redirect go elsewhere; the caller's cwd
+    // says nothing about the target, so keep conservatively.
+    if verb.starts_with('-') && !GO_ANYWHERE_VERBS.contains(&verb) {
+        return false;
+    }
     if GO_ANYWHERE_VERBS.contains(&verb) {
         return false;
     }
     // `go install pkg@version` works anywhere (version suffix gate).
     if verb == "install" && cmd.split_whitespace().any(|t| t.contains('@')) {
+        return false;
+    }
+    // `go run file.go` / `go build file.go` work in file mode without a module.
+    if matches!(verb, "run" | "build" | "vet") && cmd.split_whitespace().any(|t| t.ends_with(".go"))
+    {
         return false;
     }
     // `go mod init`, `go mod download …@ver` — scaffold new module
@@ -128,7 +130,6 @@ mod tests {
         let cands = vec![
             c("go build ./..."),
             c("go test -v ./cmd/server"),
-            c("go run main.go"),
             c("go generate"),
             c("go vet ./..."),
             c("go mod tidy"),
@@ -137,6 +138,8 @@ mod tests {
             c("go install golang.org/x/tools/cmd/goimports@latest"),
             c("go mod init example.com/foo"),
             c("go doc net/http"),
+            c("go run main.go"),
+            c("go -C /repo test ./..."),
             c("git status"),
         ];
         let kept = filter(cands, &Project::NotGo);
@@ -144,7 +147,6 @@ mod tests {
 
         assert!(!texts.contains(&"go build ./..."));
         assert!(!texts.contains(&"go test -v ./cmd/server"));
-        assert!(!texts.contains(&"go run main.go"));
         assert!(!texts.contains(&"go generate"));
         assert!(!texts.contains(&"go vet ./..."));
         assert!(!texts.contains(&"go mod tidy"));
@@ -154,7 +156,18 @@ mod tests {
         assert!(texts.contains(&"go install golang.org/x/tools/cmd/goimports@latest"));
         assert!(texts.contains(&"go mod init example.com/foo"));
         assert!(texts.contains(&"go doc net/http"));
+        // File-mode invocations work without a module.
+        assert!(texts.contains(&"go run main.go"));
+        // `-C` retargets go elsewhere; the caller's cwd proves nothing.
+        assert!(texts.contains(&"go -C /repo test ./..."));
         assert!(texts.contains(&"git status"));
+    }
+
+    #[test]
+    fn detect_via_go_work() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("go.work"), "go 1.22\n").unwrap();
+        assert_eq!(detect(dir.path().to_str().unwrap()), Project::Go);
     }
 
     #[test]

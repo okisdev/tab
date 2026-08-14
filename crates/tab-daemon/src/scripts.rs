@@ -1,13 +1,28 @@
-use std::path::Path;
-
 use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use tab_core::{Candidate, CandidateSource};
 
+use crate::context::find_up;
+
+/// Prefixes that can complete a script name. Bare `npm` is absent on purpose:
+/// npm only runs arbitrary scripts through `npm run`.
 const PM_PREFIXES: &[(&str, &str)] = &[
     ("pnpm run ", "pnpm run "),
     ("pnpm ", "pnpm "),
     ("npm run ", "npm run "),
+    ("yarn run ", "yarn run "),
+    ("yarn ", "yarn "),
+    ("bun run ", "bun run "),
+    ("bun ", "bun "),
+];
+
+/// Prefixes recognized when filtering history. Also matches bare `npm` so
+/// `npm test` / `npm ci` outside a Node project get filtered like the rest.
+const PM_FILTER_PREFIXES: &[(&str, &str)] = &[
+    ("pnpm run ", "pnpm run "),
+    ("pnpm ", "pnpm "),
+    ("npm run ", "npm run "),
+    ("npm ", "npm "),
     ("yarn run ", "yarn run "),
     ("yarn ", "yarn "),
     ("bun run ", "bun run "),
@@ -36,11 +51,14 @@ impl Project {
     }
 }
 
-/// Detect the cwd's project state. Does a single `fs::read_to_string` + JSON
-/// parse; returns `NotNode` on any IO / parse failure so that stale PM history
-/// gets filtered rather than shown by default.
+/// Detect the project state for `cwd`. Package managers resolve the nearest
+/// `package.json` walking up from the cwd, so the detector does the same;
+/// returns `NotNode` on any IO / parse failure so that stale PM history gets
+/// filtered rather than shown by default.
 pub fn detect_project(cwd: &str) -> Project {
-    let pkg = Path::new(cwd).join("package.json");
+    let Some(pkg) = find_up(cwd, &["package.json"]) else {
+        return Project::NotNode;
+    };
     let content = match std::fs::read_to_string(&pkg) {
         Ok(c) => c,
         Err(_) => return Project::NotNode,
@@ -75,7 +93,7 @@ pub fn query_scripts_with(buffer: &str, scripts: &[String], max_results: usize) 
             .iter()
             .take(max_results)
             .map(|name| Candidate {
-                text: format!("{cmd_prefix}{name}"),
+                text: format!("{cmd_prefix}{}", shell_quote_word(name)),
                 score: 1.0,
                 match_positions: vec![],
                 source: CandidateSource::Script,
@@ -112,16 +130,31 @@ pub fn query_scripts_with(buffer: &str, scripts: &[String], max_results: usize) 
         .map(|(name, score, positions)| {
             // nucleo returns char indices into `Utf32Str`; the TUI consumes
             // char indices too (via `text.chars().enumerate()`), so shift by
-            // the char count of the prefix rather than its byte length.
-            let prefix_len = cmd_prefix.chars().count() as u32;
+            // the char count of the prefix rather than its byte length. A
+            // quoted name shifts one further for the opening quote.
+            let quoted = shell_quote_word(&name);
+            let quote_shift = u32::from(quoted != name);
+            let prefix_len = cmd_prefix.chars().count() as u32 + quote_shift;
             Candidate {
-                text: format!("{cmd_prefix}{name}"),
+                text: format!("{cmd_prefix}{quoted}"),
                 score,
                 match_positions: positions.iter().map(|p| p + prefix_len).collect(),
                 source: CandidateSource::Script,
             }
         })
         .collect()
+}
+
+/// Quote a script name for insertion into a shell buffer. Names made of the
+/// usual safe characters pass through; anything else is single-quoted so the
+/// completed command actually runs (and can't smuggle in `;`-separated text).
+fn shell_quote_word(name: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || ":._-@/+".contains(c);
+    if !name.is_empty() && name.chars().all(safe) {
+        name.to_string()
+    } else {
+        format!("'{}'", name.replace('\'', r"'\''"))
+    }
 }
 
 fn detect_prefix(buffer: &str) -> Option<(&str, &str)> {
@@ -135,8 +168,10 @@ fn detect_prefix(buffer: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn extract_pm_script(command: &str) -> Option<&str> {
-    for &(prefix, _) in PM_PREFIXES {
+/// The extracted verb plus whether it came through an explicit `<pm> run`.
+/// An explicit run can only name a declared script; builtin verbs don't apply.
+fn extract_pm_script(command: &str) -> Option<(&str, bool)> {
+    for &(prefix, _) in PM_FILTER_PREFIXES {
         if let Some(rest) = command.strip_prefix(prefix) {
             let first_word = rest.split_whitespace().next().unwrap_or("");
             if first_word.is_empty() || first_word.starts_with('-') {
@@ -147,7 +182,7 @@ fn extract_pm_script(command: &str) -> Option<&str> {
             if looks_like_path(first_word) {
                 return None;
             }
-            return Some(first_word);
+            return Some((first_word, prefix.ends_with("run ")));
         }
     }
     None
@@ -191,7 +226,7 @@ const PM_ANYWHERE_VERBS: &[&str] = &[
 /// True if the command has a `-g` or `--global` token somewhere after the PM
 /// prefix — `pnpm install -g typescript` succeeds anywhere.
 fn is_global_install(command: &str) -> bool {
-    for &(prefix, _) in PM_PREFIXES {
+    for &(prefix, _) in PM_FILTER_PREFIXES {
         if let Some(rest) = command.strip_prefix(prefix) {
             return rest
                 .split_whitespace()
@@ -264,19 +299,25 @@ pub fn filter_pm_history(candidates: Vec<Candidate>, project: &Project) -> Vec<C
     candidates
         .into_iter()
         .filter(|c| {
-            let Some(script) = extract_pm_script(&c.text) else {
+            let Some((script, explicit_run)) = extract_pm_script(&c.text) else {
                 return true; // not a PM invocation at all
             };
             // `pnpm dlx`, `bun x`, `pnpm create`, `pnpm install -g pkg` all work
             // regardless of the cwd — never filter them out.
-            if PM_ANYWHERE_VERBS.contains(&script) || is_global_install(&c.text) {
+            if !explicit_run && (PM_ANYWHERE_VERBS.contains(&script) || is_global_install(&c.text))
+            {
                 return true;
             }
+            let declared = |scripts: &[String]| scripts.iter().any(|s| s == script);
             match project {
                 Project::NotNode => false,
-                Project::NoScripts => PM_BUILTINS.contains(&script),
+                Project::NoScripts => !explicit_run && PM_BUILTINS.contains(&script),
                 Project::Scripts(scripts) => {
-                    PM_BUILTINS.contains(&script) || scripts.iter().any(|s| s == script)
+                    if explicit_run {
+                        declared(scripts)
+                    } else {
+                        PM_BUILTINS.contains(&script) || declared(scripts)
+                    }
                 }
             }
         })
@@ -318,10 +359,43 @@ mod tests {
 
     #[test]
     fn extract_pm_script_from_text() {
-        assert_eq!(extract_pm_script("pnpm run dev --watch"), Some("dev"));
-        assert_eq!(extract_pm_script("yarn build"), Some("build"));
+        assert_eq!(
+            extract_pm_script("pnpm run dev --watch"),
+            Some(("dev", true))
+        );
+        assert_eq!(extract_pm_script("yarn build"), Some(("build", false)));
+        assert_eq!(extract_pm_script("npm test"), Some(("test", false)));
         assert_eq!(extract_pm_script("git status"), None);
         assert_eq!(extract_pm_script("pnpm --silent"), None);
+    }
+
+    #[test]
+    fn bare_npm_filtered_outside_node_project() {
+        let cands: Vec<Candidate> = ["npm test", "npm ci", "npm install"]
+            .iter()
+            .map(|t| Candidate {
+                text: (*t).into(),
+                score: 1.0,
+                match_positions: vec![],
+                source: CandidateSource::History,
+            })
+            .collect();
+        assert!(filter_pm_history(cands, &Project::NotNode).is_empty());
+    }
+
+    #[test]
+    fn explicit_run_requires_declared_script() {
+        // `npm run install` fails when no script named install exists, even
+        // though `install` is a manager builtin.
+        let cands = vec![Candidate {
+            text: "npm run install".into(),
+            score: 1.0,
+            match_positions: vec![],
+            source: CandidateSource::History,
+        }];
+        assert!(filter_pm_history(cands.clone(), &Project::NoScripts).is_empty());
+        let with_script = Project::Scripts(vec!["install".into()]);
+        assert_eq!(filter_pm_history(cands, &with_script).len(), 1);
     }
 
     #[test]
@@ -384,6 +458,22 @@ mod tests {
     fn non_pm_buffer_returns_empty() {
         let scripts = vec!["dev".into()];
         assert!(query_scripts_with("git status", &scripts, 10).is_empty());
+    }
+
+    #[test]
+    fn unsafe_script_names_are_quoted() {
+        let scripts = vec!["docs; rm -rf /".into(), "my script".into(), "dev".into()];
+        let cands = query_scripts_with("pnpm run ", &scripts, 10);
+        let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
+        assert!(texts.contains(&"pnpm run 'docs; rm -rf /'"));
+        assert!(texts.contains(&"pnpm run 'my script'"));
+        assert!(texts.contains(&"pnpm run dev"));
+    }
+
+    #[test]
+    fn shell_quote_word_escapes_embedded_quote() {
+        assert_eq!(shell_quote_word("a'b"), r"'a'\''b'");
+        assert_eq!(shell_quote_word("docs:dev"), "docs:dev");
     }
 
     #[test]
@@ -529,7 +619,7 @@ mod tests {
 
     #[test]
     fn bun_runtime_file_survives_every_filter() {
-        let runtime = vec!["bun index.ts", "bun ./server.mjs"];
+        let runtime = ["bun index.ts", "bun ./server.mjs"];
         let cands: Vec<Candidate> = runtime
             .iter()
             .map(|t| Candidate {

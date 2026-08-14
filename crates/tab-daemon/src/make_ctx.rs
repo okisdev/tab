@@ -17,7 +17,8 @@ pub enum Project {
 
 pub fn detect(cwd: &str) -> Project {
     let dir = Path::new(cwd);
-    for name in ["Makefile", "makefile", "GNUmakefile"] {
+    // GNU make's own precedence: GNUmakefile, then makefile, then Makefile.
+    for name in ["GNUmakefile", "makefile", "Makefile"] {
         let path = dir.join(name);
         if path.is_file() {
             let targets = parse_targets(&path).unwrap_or_default();
@@ -29,6 +30,7 @@ pub fn detect(cwd: &str) -> Project {
 
 fn parse_targets(path: &Path) -> Option<Vec<String>> {
     let content = std::fs::read_to_string(path).ok()?;
+    let mut seen = std::collections::HashSet::new();
     let mut out: Vec<String> = Vec::new();
 
     for line in content.lines() {
@@ -46,20 +48,21 @@ fn parse_targets(path: &Path) -> Option<Vec<String>> {
             continue;
         }
 
-        let name = line[..colon].trim();
-        if name.is_empty()
-            || name.starts_with('.')            // .PHONY, .SUFFIXES, …
-            || name.contains(' ')               // multi-target rule; skip for now
-            || name.contains('%')               // pattern rule
-            || name.contains('$')               // variable expansion in target
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_/.".contains(c))
-        {
-            continue;
-        }
-        if !out.iter().any(|t| t == name) {
-            out.push(name.to_string());
+        // `build test:` declares each name as its own target.
+        for name in line[..colon].split_whitespace() {
+            if name.is_empty()
+                || name.starts_with('.')            // .PHONY, .SUFFIXES, …
+                || name.contains('%')               // pattern rule
+                || name.contains('$')               // variable expansion in target
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_/.".contains(c))
+            {
+                continue;
+            }
+            if seen.insert(name.to_string()) {
+                out.push(name.to_string());
+            }
         }
     }
     Some(out)
@@ -161,6 +164,33 @@ VAR := foo
             detect(dir.path().to_str().unwrap()),
             Project::Makefile(_)
         ));
+    }
+
+    #[test]
+    fn gnumakefile_takes_precedence_like_gnu_make() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("GNUmakefile"), "gnu-target:\n\techo hi\n").unwrap();
+        std::fs::write(dir.path().join("Makefile"), "plain-target:\n\techo hi\n").unwrap();
+        match detect(dir.path().to_str().unwrap()) {
+            Project::Makefile(t) => {
+                assert!(t.contains(&"gnu-target".to_string()));
+                assert!(!t.contains(&"plain-target".to_string()));
+            }
+            other => panic!("expected Makefile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn multi_target_rule_declares_each_target() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Makefile"), "build test:\n\techo hi\n").unwrap();
+        match detect(dir.path().to_str().unwrap()) {
+            Project::Makefile(t) => {
+                assert!(t.contains(&"build".to_string()));
+                assert!(t.contains(&"test".to_string()));
+            }
+            other => panic!("expected Makefile, got {other:?}"),
+        }
     }
 
     #[test]

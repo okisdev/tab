@@ -4,9 +4,9 @@
 //! fail with "could not find `Cargo.toml`". Same UX bug as pnpm: muscle-memory
 //! history pollutes completions.
 
-use std::path::Path;
-
 use tab_core::Candidate;
+
+use crate::context::find_up;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Project {
@@ -14,21 +14,12 @@ pub enum Project {
     Cargo,
 }
 
-/// Walk up from `cwd` looking for a `Cargo.toml`. Stops at the filesystem root
-/// or a `.git` directory (repo boundary). Cap depth at 16 to bound stat cost.
 pub fn detect(cwd: &str) -> Project {
-    let mut current: Option<&Path> = Some(Path::new(cwd));
-    for _ in 0..16 {
-        let Some(dir) = current else { break };
-        if dir.join("Cargo.toml").is_file() {
-            return Project::Cargo;
-        }
-        if dir.join(".git").exists() {
-            break;
-        }
-        current = dir.parent();
+    if find_up(cwd, &["Cargo.toml"]).is_some() {
+        Project::Cargo
+    } else {
+        Project::NotCargo
     }
-    Project::NotCargo
 }
 
 /// Cargo subcommands that work without a `Cargo.toml` in scope. Third-party
@@ -46,7 +37,6 @@ const CARGO_ANYWHERE: &[&str] = &[
     "logout",
     "owner",
     "yank",
-    "publish",
     "version",
     "--version",
     "-V",
@@ -78,7 +68,10 @@ pub fn filter(cands: Vec<Candidate>, project: &Project) -> Vec<Candidate> {
             };
             match project {
                 Project::Cargo => true,
-                Project::NotCargo => CARGO_ANYWHERE.contains(&verb),
+                Project::NotCargo => {
+                    // An explicit manifest works from any cwd.
+                    CARGO_ANYWHERE.contains(&verb) || c.text.contains("--manifest-path")
+                }
             }
         })
         .collect()
