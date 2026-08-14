@@ -87,6 +87,36 @@ pub fn resolve_sources(config: &Config) -> Vec<(ShellKind, PathBuf)> {
         .collect()
 }
 
+/// Load + merge entries from all configured history files.
+pub fn load_all(config: &Config) -> Vec<HistoryEntry> {
+    let mut all = Vec::new();
+    for (shell, path) in resolve_sources(config) {
+        let result = match shell {
+            ShellKind::Zsh => crate::zsh::Zsh::parse(&path),
+            ShellKind::Bash => crate::bash::Bash::parse(&path),
+            ShellKind::Fish => crate::fish::Fish::parse(&path),
+            ShellKind::Pwsh => crate::pwsh::Pwsh::parse(&path),
+        };
+        match result {
+            Ok(mut entries) => {
+                tracing::info!(
+                    "loaded {} entries from {} ({:?})",
+                    entries.len(),
+                    shell.as_str(),
+                    path
+                );
+                all.append(&mut entries);
+            }
+            Err(e) => tracing::warn!(
+                "failed to parse {} history at {:?}: {e}",
+                shell.as_str(),
+                path
+            ),
+        }
+    }
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,34 +234,4 @@ mod tests {
         // resolve_sources filters them out.
         assert!(resolve_sources(&config).is_empty());
     }
-}
-
-/// Load + merge entries from all configured history files.
-pub fn load_all(config: &Config) -> Vec<HistoryEntry> {
-    let mut all = Vec::new();
-    for (shell, path) in resolve_sources(config) {
-        let result = match shell {
-            ShellKind::Zsh => crate::zsh::Zsh::parse(&path),
-            ShellKind::Bash => crate::bash::Bash::parse(&path),
-            ShellKind::Fish => crate::fish::Fish::parse(&path),
-            ShellKind::Pwsh => crate::pwsh::Pwsh::parse(&path),
-        };
-        match result {
-            Ok(mut entries) => {
-                tracing::info!(
-                    "loaded {} entries from {} ({:?})",
-                    entries.len(),
-                    shell.as_str(),
-                    path
-                );
-                all.append(&mut entries);
-            }
-            Err(e) => tracing::warn!(
-                "failed to parse {} history at {:?}: {e}",
-                shell.as_str(),
-                path
-            ),
-        }
-    }
-    all
 }
