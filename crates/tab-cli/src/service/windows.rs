@@ -9,14 +9,14 @@ fn startup_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("Microsoft/Windows/Start Menu/Programs/Startup"))
 }
 
-fn startup_file() -> PathBuf {
-    startup_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("tab-daemon.vbs")
+fn startup_file() -> Option<PathBuf> {
+    startup_dir().map(|d| d.join("tab-daemon.vbs"))
 }
 
 pub fn install(daemon_bin: &Path) -> Result<()> {
-    let vbs = startup_file();
+    let Some(vbs) = startup_file() else {
+        anyhow::bail!("could not resolve the Startup folder (%APPDATA% unset?)");
+    };
     if let Some(parent) = vbs.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -24,12 +24,15 @@ pub fn install(daemon_bin: &Path) -> Result<()> {
     println!("wrote {}", vbs.display());
 
     spawn_detached(daemon_bin)?;
-    println!("tab-daemon started (auto-starts on next login)");
+    println!("tab-daemon launched (or already running); auto-starts on next login");
     Ok(())
 }
 
 pub fn uninstall() -> Result<()> {
-    let vbs = startup_file();
+    let Some(vbs) = startup_file() else {
+        println!("startup shortcut location unavailable");
+        return Ok(());
+    };
     if vbs.exists() {
         std::fs::remove_file(&vbs)?;
         println!("removed {}", vbs.display());
@@ -46,11 +49,9 @@ pub fn uninstall() -> Result<()> {
 }
 
 pub fn status() -> Result<()> {
-    let vbs = startup_file();
-    if vbs.exists() {
-        println!("startup  : installed ({})", vbs.display());
-    } else {
-        println!("startup  : not installed");
+    match startup_file() {
+        Some(vbs) if vbs.exists() => println!("startup  : installed ({})", vbs.display()),
+        _ => println!("startup  : not installed"),
     }
     Ok(())
 }

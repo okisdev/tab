@@ -77,18 +77,17 @@ mod tests {
 
     #[test]
     fn zsh_script_strips_control_chars() {
-        // Regression guard: buffer must be sanitized before JSON encoding.
+        // Regression guard: buffer and cwd must be sanitized before JSON
+        // encoding. [[:cntrl:]] covers \t, \n, \r, and \x1f in one pass.
         let s = script_for("zsh").unwrap();
         assert!(
-            s.contains("${BUFFER//$'\\t'/ }"),
-            "zsh script must strip literal tabs from BUFFER before JSON encoding"
+            s.contains("${BUFFER//[[:cntrl:]]/ }"),
+            "zsh script must strip control chars from BUFFER before JSON encoding"
         );
         assert!(
-            s.contains("${buf//$'\\x1f'/ }"),
-            "zsh script must strip \\x1f (field separator) from buf"
+            s.contains("${PWD//[[:cntrl:]]/ }"),
+            "zsh script must strip control chars from PWD before JSON encoding"
         );
-        assert!(s.contains("${buf//$'\\n'/ }"));
-        assert!(s.contains("${buf//$'\\r'/ }"));
     }
 
     #[test]
@@ -99,12 +98,70 @@ mod tests {
         // on this matching.
         let s = script_for("zsh").unwrap();
         assert!(
-            s.contains(r#"cur_buf="${BUFFER//$'\t'/ }""#),
-            "response handler must sanitize BUFFER (tabs) before comparing to echo"
+            s.contains(r#"cur_buf="${BUFFER//[[:cntrl:]]/ }""#),
+            "response handler must sanitize BUFFER before comparing to echo"
         );
         assert!(
             s.contains(r#""$_echo" != "$cur_buf""#),
             "response handler must reject responses whose echo doesn't match the live buffer"
+        );
+    }
+
+    #[test]
+    fn zsh_script_functions_are_option_fenced() {
+        // A user's setopt (KSH_ARRAYS, SH_WORD_SPLIT, …) must not change how
+        // the plugin indexes arrays or splits words.
+        let s = script_for("zsh").unwrap();
+        assert!(
+            s.matches("emulate -L zsh").count() >= 15,
+            "every function body needs an emulate -L zsh fence"
+        );
+    }
+
+    #[test]
+    fn zsh_script_unregisters_dead_coproc_fd() {
+        // When the hook dies, the fd hits EOF and stays readable forever; the
+        // zle -F handler must close/unregister or ZLE busy-loops on it.
+        let s = script_for("zsh").unwrap();
+        assert!(s.contains(r#"local fd="$1" err="$2""#));
+        assert!(
+            s.contains("if (( ! got_line )); then"),
+            "handler must treat a lineless wakeup as EOF and close the coproc"
+        );
+    }
+
+    #[test]
+    fn zsh_script_uses_additive_hooks() {
+        // trap EXIT and a bare zle -N zle-line-init would clobber handlers
+        // installed by the user or other plugins.
+        let s = script_for("zsh").unwrap();
+        assert!(s.contains("add-zsh-hook zshexit __tab_cleanup"));
+        assert!(!s.contains("trap __tab_cleanup EXIT"));
+        assert!(s.contains("add-zle-hook-widget line-init __tab_line_init_widget"));
+        assert!(!s.contains("zle -N zle-line-init"));
+    }
+
+    #[test]
+    fn zsh_script_preserves_existing_user_widgets() {
+        let s = script_for("zsh").unwrap();
+        assert!(
+            s.contains("zle -A \"$widget\" \"__tab_orig_${widget}\""),
+            "user-defined widgets must be aliased and chained, not discarded"
+        );
+        assert!(
+            s.contains(
+                r#"[[ "${widgets[$widget]}" == "user:__tab_wrapped_${widget}" ]] && return 0"#
+            ),
+            "re-sourcing must not wrap the wrapper into infinite recursion"
+        );
+    }
+
+    #[test]
+    fn zsh_script_leaves_esc_alone_in_vi_mode() {
+        let s = script_for("zsh").unwrap();
+        assert!(
+            s.contains("bindkey -lL main"),
+            "Esc binding must be gated on the main keymap not being viins"
         );
     }
 
@@ -165,9 +222,9 @@ mod tests {
     #[test]
     fn zsh_script_resets_state_on_new_line() {
         // Regression: Ctrl-C left __tab_active=1, causing the next Tab to
-        // insert a stale candidate. zle-line-init widget must reset.
+        // insert a stale candidate. The line-init hook must reset.
         let s = script_for("zsh").unwrap();
-        assert!(s.contains("zle -N zle-line-init __tab_line_init_widget"));
+        assert!(s.contains("add-zle-hook-widget line-init __tab_line_init_widget"));
         assert!(s.contains("__tab_reset_state"));
     }
 
