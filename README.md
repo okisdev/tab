@@ -14,7 +14,8 @@ zsh gets the full ghost-text experience. bash / fish / pwsh get an in-terminal p
 # install via Homebrew (macOS)
 brew install okisdev/tap/tab
 # or build from source:
-cargo install --path crates/tab-cli --path crates/tab-daemon
+cargo install --path crates/tab-cli
+cargo install --path crates/tab-daemon
 # or: cargo build --release   # then put ./target/release/tab{,-daemon} on PATH
 
 # install the background service and print shell hints
@@ -26,7 +27,7 @@ tab install
 
 `tab install` auto-detects your OS and registers:
 
-- macOS: launchd agent `~/Library/LaunchAgents/com.tab.daemon.plist`
+- macOS: launchd agent `~/Library/LaunchAgents/com.okisdev.tab.daemon.plist`
 - Linux: systemd user unit `~/.config/systemd/user/tab.service`
 - Windows: startup shortcut `…\Start Menu\Programs\Startup\tab-daemon.vbs` (no console window)
 
@@ -83,9 +84,9 @@ requires the `PSReadLine` module (bundled with PowerShell 5.1+ and all pwsh 7.x)
 
 | OS | IPC | service manager | history sources auto-detected |
 |---|---|---|---|
-| macOS   | unix socket under `$XDG_RUNTIME_DIR/tab-<uid>/` if set, else `$TMPDIR/tab-<uid>/` | launchd user agent | `~/.zsh_history`, `~/.bash_history`, `~/Library/Application Support/fish/fish_history`, `~/.local/share/powershell/PSReadLine/ConsoleHost_history.txt` |
-| Linux   | unix socket under `$XDG_RUNTIME_DIR/tab-<uid>/`, falls back to `$TMPDIR/tab-<uid>/` | systemd user unit | `~/.zsh_history`, `~/.bash_history`, `~/.local/share/fish/fish_history`, `~/.local/share/powershell/PSReadLine/ConsoleHost_history.txt` |
-| Windows | named pipe `\\.\pipe\tab-<user>.sock` | startup shortcut (no admin) | `%APPDATA%\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt` plus any unix-style history files you have in `%USERPROFILE%` |
+| macOS   | unix socket under `$XDG_RUNTIME_DIR/tab-<uid>/` if set, else `$TMPDIR/tab-<uid>/` | launchd user agent | `~/.zsh_history`, `~/.bash_history`, `~/.local/share/fish/fish_history`, `~/.local/share/powershell/PSReadLine/ConsoleHost_history.txt` (fish and pwsh follow `$XDG_DATA_HOME` when set) |
+| Linux   | unix socket under `$XDG_RUNTIME_DIR/tab-<uid>/`, falls back to `$TMPDIR/tab-<uid>/` (`/tmp` if unset) | systemd user unit | `~/.zsh_history`, `~/.bash_history`, `~/.local/share/fish/fish_history`, `~/.local/share/powershell/PSReadLine/ConsoleHost_history.txt` (fish and pwsh follow `$XDG_DATA_HOME` when set) |
+| Windows | named pipe `\\.\pipe\tab-<user>-<hash>.sock` | startup shortcut (no admin) | `%APPDATA%\Microsoft\PowerShell\PSReadLine\ConsoleHost_history.txt` (pwsh 7), falling back to the `Microsoft\Windows\PowerShell` path (PowerShell 5.1), plus `%APPDATA%\fish\fish_history` |
 
 the daemon loads every history file that exists; you can override the set via `config.toml` (see below).
 
