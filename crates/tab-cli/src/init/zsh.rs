@@ -1,6 +1,8 @@
 pub const SCRIPT: &str = r#"
 # tab - zsh integration (async ghost-text). Install: eval "$(tab init zsh)"
 
+zmodload zsh/zleparameter 2>/dev/null
+
 __tab_bin="${commands[tab]:-tab}"
 __tab_selected=0
 __tab_active=0
@@ -16,6 +18,7 @@ __tab_fd_out=""
 : ${TAB_SHOW_ICONS:=0}
 
 __tab_close_coproc() {
+    emulate -L zsh
     # `exec REDIR` with no command applies all redirections to the current
     # shell permanently, so a trailing `2>/dev/null` here would silently leave
     # the shell's stderr pointing at /dev/null forever. Wrap the exec in a
@@ -36,11 +39,12 @@ __tab_close_coproc() {
 }
 
 __tab_start_coproc() {
+    emulate -L zsh
     if [[ -n "$__tab_coproc_pid" ]] && kill -0 "$__tab_coproc_pid" 2>/dev/null; then
         return 0
     fi
     __tab_close_coproc
-    setopt LOCAL_OPTIONS NO_MONITOR NO_NOTIFY 2>/dev/null
+    setopt NO_MONITOR NO_NOTIFY 2>/dev/null
     coproc { trap '' INT; exec "$__tab_bin" hook; } 2>/dev/null || return 1
     __tab_coproc_pid=$!
     # Drop the coproc from the job table; otherwise `%j` stays >=1 for the
@@ -56,6 +60,7 @@ __tab_start_coproc() {
 }
 
 __tab_send_async() {
+    emulate -L zsh
     __tab_start_coproc || return 1
     if ! print -u "$__tab_fd_in" -- "$1" 2>/dev/null; then
         __tab_close_coproc
@@ -66,25 +71,37 @@ __tab_send_async() {
 }
 
 # zle -F callbacks run outside widget context (BUFFER/CURSOR/POSTDISPLAY not
-# exposed). Drain the pipe here and trampoline into a real widget.
+# exposed). Drain the pipe here and trampoline into a real widget. The second
+# argument is set (hup/nval/err) on fd error conditions; both that and a
+# wakeup that yields no complete line mean the hook is gone, and the handler
+# must unregister itself or zle keeps calling it in a busy loop on the
+# permanently-readable EOF fd.
 __tab_response_handler() {
-    local fd=$1
+    emulate -L zsh
+    local fd="$1" err="$2"
+    if [[ -n "$err" ]]; then
+        __tab_close_coproc
+        return 0
+    fi
     local _resp
+    local -i got_line=0
     while IFS= read -r -u "$fd" -t 0 _resp 2>/dev/null; do
+        got_line=1
         [[ -z "$_resp" ]] && continue
         zle __tab_apply_response -- "$_resp"
     done
+    if (( ! got_line )); then
+        __tab_close_coproc
+    fi
     return 0
 }
 
 __tab_apply_response_widget() {
+    emulate -L zsh
     local _resp="$1"
     local _sep=$'\x1f'
     local _echo="${_resp%%$_sep*}"
-    local cur_buf="${BUFFER//$'\t'/ }"
-    cur_buf="${cur_buf//$'\n'/ }"
-    cur_buf="${cur_buf//$'\r'/ }"
-    cur_buf="${cur_buf//$'\x1f'/ }"
+    local cur_buf="${BUFFER//[[:cntrl:]]/ }"
     if [[ -z "$BUFFER" || $__tab_dismissed -eq 1 || "$_echo" != "$cur_buf" ]]; then
         return 0
     fi
@@ -104,6 +121,7 @@ __tab_apply_response_widget() {
 zle -N __tab_apply_response __tab_apply_response_widget
 
 __tab_parse() {
+    emulate -L zsh
     __tab_candidates=()
     __tab_sources=()
     [[ -z "$__tab_response" ]] && return 1
@@ -122,6 +140,7 @@ __tab_parse() {
 }
 
 __tab_clear_highlight() {
+    emulate -L zsh
     local -a _rh=()
     local _e
     for _e in "${(@)region_highlight}"; do
@@ -132,6 +151,7 @@ __tab_clear_highlight() {
 }
 
 __tab_render() {
+    emulate -L zsh
     local n=${#__tab_candidates[@]}
     if (( n == 0 )); then
         __tab_clear_highlight
@@ -193,6 +213,7 @@ __tab_render() {
 }
 
 __tab_update_async() {
+    emulate -L zsh
     if [[ -z "$BUFFER" ]]; then
         __tab_active=0
         __tab_candidates=()
@@ -206,20 +227,19 @@ __tab_update_async() {
     # char; drop stale state immediately and let the response repaint.
     __tab_clear_highlight
     POSTDISPLAY=""
-    # Sanitize control bytes so bracketed-paste with embedded tabs/newlines
+    # Strip every control byte so bracketed-paste with embedded tabs/newlines
     # still forms valid JSON and the daemon's buffer-echo correlation matches.
-    local buf="${BUFFER//$'\t'/ }"
-    buf="${buf//$'\n'/ }"
-    buf="${buf//$'\r'/ }"
-    buf="${buf//$'\x1f'/ }"
+    local buf="${BUFFER//[[:cntrl:]]/ }"
     local json_buf="${buf//\\/\\\\}"
     json_buf="${json_buf//\"/\\\"}"
-    local cwd="${PWD//\\/\\\\}"
+    local cwd="${PWD//[[:cntrl:]]/ }"
+    cwd="${cwd//\\/\\\\}"
     cwd="${cwd//\"/\\\"}"
     __tab_send_async "{\"buffer\":\"$json_buf\",\"cwd\":\"$cwd\"}"
 }
 
 __tab_accept() {
+    emulate -L zsh
     (( __tab_active )) || { zle expand-or-complete; return; }
     local text="${__tab_candidates[$(( __tab_selected + 1 ))]}"
     if [[ -n "$text" ]]; then
@@ -233,16 +253,36 @@ __tab_accept() {
     zle -M ""
 }
 
+# Wrap a widget so every buffer edit re-queries the daemon. A previously
+# user-defined widget (another plugin's wrapper) is preserved under
+# __tab_orig_<name> and still runs; builtins are called directly. Re-sourcing
+# is a no-op so the wrapper never ends up calling itself.
 __tab_wrap_widget() {
+    emulate -L zsh
     local widget="$1"
-    eval "
-        __tab_orig_${widget}() { zle .${widget}; }
-        __tab_wrapped_${widget}() {
-            __tab_orig_${widget}
-            __tab_update_async
-        }
-        zle -N ${widget} __tab_wrapped_${widget}
-    "
+    [[ "${widgets[$widget]}" == "user:__tab_wrapped_${widget}" ]] && return 0
+    case "${widgets[$widget]:-builtin}" in
+        user:*)
+            zle -A "$widget" "__tab_orig_${widget}"
+            eval "
+                __tab_wrapped_${widget}() {
+                    emulate -L zsh
+                    zle __tab_orig_${widget} -- \"\$@\"
+                    __tab_update_async
+                }
+            "
+            ;;
+        *)
+            eval "
+                __tab_wrapped_${widget}() {
+                    emulate -L zsh
+                    zle .${widget}
+                    __tab_update_async
+                }
+            "
+            ;;
+    esac
+    zle -N "$widget" "__tab_wrapped_${widget}"
 }
 
 __tab_wrap_widget self-insert
@@ -259,6 +299,7 @@ zle -N __tab_accept_widget
 bindkey '^I' __tab_accept_widget
 
 __tab_forward_char() {
+    emulate -L zsh
     if [[ $CURSOR -eq ${#BUFFER} ]] && (( __tab_active )); then
         __tab_accept
     else
@@ -270,6 +311,7 @@ bindkey '\e[C' __tab_forward_char
 bindkey '\eOC' __tab_forward_char
 
 __tab_nav_up() {
+    emulate -L zsh
     if (( __tab_active )); then
         (( __tab_selected > 0 )) && (( __tab_selected-- ))
         __tab_render
@@ -278,6 +320,7 @@ __tab_nav_up() {
     fi
 }
 __tab_nav_down() {
+    emulate -L zsh
     if (( __tab_active )); then
         (( __tab_selected < ${#__tab_candidates[@]} - 1 )) && (( __tab_selected++ ))
         __tab_render
@@ -297,6 +340,7 @@ bindkey '\eOB' __tab_nav_down
 # matcher returns near-misses, __tab_active flips to 1, and the command never
 # ran while $? stuck to its previous value.
 __tab_enter() {
+    emulate -L zsh
     if (( __tab_active )); then
         __tab_active=0
         __tab_candidates=()
@@ -310,6 +354,7 @@ zle -N __tab_enter
 bindkey '^M' __tab_enter
 
 __tab_dismiss() {
+    emulate -L zsh
     if (( __tab_active )); then
         __tab_active=0
         __tab_dismissed=1
@@ -320,9 +365,14 @@ __tab_dismiss() {
     fi
 }
 zle -N __tab_dismiss
-bindkey '\e' __tab_dismiss
+# In vi mode Esc must keep switching keymaps; only claim it under emacs-style
+# bindings.
+if [[ "$(bindkey -lL main 2>/dev/null)" != *viins* ]]; then
+    bindkey '\e' __tab_dismiss
+fi
 
 __tab_reset_state() {
+    emulate -L zsh
     __tab_active=0
     __tab_dismissed=0
     __tab_candidates=()
@@ -335,20 +385,24 @@ __tab_reset_state() {
 __tab_preexec() { __tab_reset_state; }
 
 # Without this, Ctrl-C mid-edit leaves __tab_active=1 and the next Tab inserts
-# a stale candidate from the prior line.
+# a stale candidate from the prior line. Registered through the hook-widget
+# machinery so other plugins' line-init handlers keep running.
 __tab_line_init_widget() {
+    emulate -L zsh
     __tab_reset_state
     zle -M ""
 }
-zle -N zle-line-init __tab_line_init_widget
 
-autoload -Uz add-zsh-hook
+autoload -Uz add-zsh-hook add-zle-hook-widget
 add-zsh-hook preexec __tab_preexec
+add-zle-hook-widget line-init __tab_line_init_widget
 
 __tab_cleanup() {
     __tab_close_coproc
 }
-trap __tab_cleanup EXIT
+# add-zsh-hook keeps any EXIT/zshexit handlers the user already installed; a
+# bare `trap ... EXIT` would replace them.
+add-zsh-hook zshexit __tab_cleanup
 
 # zsh-autosuggestions also wraps self-insert and writes POSTDISPLAY; whichever
 # plugin sources last wins and the other is silently broken. Disable it.

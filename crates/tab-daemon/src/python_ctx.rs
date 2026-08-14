@@ -11,6 +11,8 @@ use std::path::Path;
 
 use tab_core::Candidate;
 
+use crate::context::find_up;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Project {
     NotPython,
@@ -30,13 +32,14 @@ const PY_MANIFESTS: &[&str] = &[
     "tox.ini",
 ];
 
+/// Poetry, pipenv, and uv resolve their manifest walking up from the cwd, so
+/// the manifest check walks up too. `requirements*.txt` is a pip convention
+/// relative to where pip runs; it is only checked in the cwd itself.
 pub fn detect(cwd: &str) -> Project {
-    let dir = Path::new(cwd);
-    if PY_MANIFESTS.iter().any(|m| dir.join(m).is_file()) {
+    if find_up(cwd, PY_MANIFESTS).is_some() {
         return Project::Python;
     }
-    // any `requirements*.txt` is also a strong Python signal
-    if let Ok(entries) = std::fs::read_dir(dir) {
+    if let Ok(entries) = std::fs::read_dir(Path::new(cwd)) {
         for e in entries.flatten() {
             let n = e.file_name();
             let n = n.to_string_lossy();

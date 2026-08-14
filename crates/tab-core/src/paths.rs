@@ -20,8 +20,10 @@ pub fn runtime_dir() -> PathBuf {
     }
     let tmpdir = std::env::var_os("TMPDIR")
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "/tmp".into());
-    PathBuf::from(tmpdir).join(format!("tab-{uid}"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    tmpdir.join(format!("tab-{uid}"))
 }
 
 #[cfg(windows)]
@@ -35,40 +37,50 @@ pub fn socket_file() -> PathBuf {
     runtime_dir().join("shell.sock")
 }
 
-pub fn pid_file() -> PathBuf {
-    runtime_dir().join("daemon.pid")
+/// XDG data home. Fish and pwsh follow the XDG spec on every unix including
+/// macOS, so `dirs::data_dir()` (`~/Library/Application Support` there) would
+/// point at files those shells never write.
+#[cfg(not(windows))]
+fn xdg_data_home(home: &std::path::Path) -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share"))
 }
 
 pub fn default_history_path(shell: &str) -> Option<PathBuf> {
     let home = dirs::home_dir()?;
     match shell {
-        "zsh" => Some(
-            std::env::var_os("HISTFILE")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".zsh_history")),
-        ),
-        "bash" => Some(
-            std::env::var_os("HISTFILE")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".bash_history")),
-        ),
+        "zsh" => Some(home.join(".zsh_history")),
+        "bash" => Some(home.join(".bash_history")),
         "fish" => {
-            if let Some(base) = dirs::data_dir() {
-                Some(base.join("fish/fish_history"))
-            } else {
-                Some(home.join(".local/share/fish/fish_history"))
+            #[cfg(windows)]
+            {
+                dirs::data_dir().map(|d| d.join("fish/fish_history"))
+            }
+            #[cfg(not(windows))]
+            {
+                Some(xdg_data_home(&home).join("fish/fish_history"))
             }
         }
         "pwsh" => {
             #[cfg(windows)]
             {
-                dirs::data_dir().map(|d| {
-                    d.join("Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt")
+                // pwsh 7 writes under Microsoft/PowerShell; only Windows
+                // PowerShell 5.1 uses the Microsoft/Windows/PowerShell tree.
+                let base = dirs::data_dir()?;
+                let modern = base.join("Microsoft/PowerShell/PSReadLine/ConsoleHost_history.txt");
+                let legacy =
+                    base.join("Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt");
+                Some(if !modern.exists() && legacy.exists() {
+                    legacy
+                } else {
+                    modern
                 })
             }
             #[cfg(not(windows))]
             {
-                Some(home.join(".local/share/powershell/PSReadLine/ConsoleHost_history.txt"))
+                Some(xdg_data_home(&home).join("powershell/PSReadLine/ConsoleHost_history.txt"))
             }
         }
         _ => None,
@@ -94,11 +106,6 @@ mod tests {
     }
 
     #[test]
-    fn pid_file_under_runtime_dir() {
-        assert!(pid_file().starts_with(runtime_dir()));
-    }
-
-    #[test]
     fn default_history_paths_known_shells() {
         for shell in &["zsh", "bash", "fish", "pwsh"] {
             let p = default_history_path(shell);
@@ -110,6 +117,18 @@ mod tests {
     fn default_history_unknown_shell() {
         assert!(default_history_path("tcsh").is_none());
         assert!(default_history_path("").is_none());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn fish_and_pwsh_follow_xdg_not_platform_data_dir() {
+        // Fish and pwsh write under XDG data home on every unix, macOS
+        // included; `~/Library/Application Support` would never be read.
+        for shell in ["fish", "pwsh"] {
+            let p = default_history_path(shell).unwrap();
+            let s = p.to_string_lossy().into_owned();
+            assert!(!s.contains("Library/Application Support"), "{shell}: {s}");
+        }
     }
 
     #[cfg(unix)]

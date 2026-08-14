@@ -1,7 +1,7 @@
 use anyhow::Result;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{RwLock, Semaphore};
 
 use interprocess::local_socket::tokio::prelude::*;
@@ -19,8 +19,11 @@ const MAX_BUFFER_CHARS: usize = 2048;
 /// Max concurrent client connections. A misbehaving shell can't block everyone.
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
-/// Idle-read timeout — drop slowloris clients.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Deadline for writing a response. A client that stops reading must not pin
+/// its connection permit forever. Reads have no idle deadline: hook
+/// coprocesses hold one connection for the whole shell session and are idle
+/// whenever the user isn't typing.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct DaemonState {
     pub history: Arc<tab_history::HistoryIndex>,
@@ -36,28 +39,36 @@ pub async fn run() -> Result<()> {
         config: Arc::new(config),
     }));
 
-    // Reload loop: refresh config + index on disk changes + rotate log.
+    // Reload loop: refresh config + index on disk changes, rebuilding the
+    // watcher when the configured source set itself changes.
     let reload_state = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut tick_count: u64 = 0;
+        let mut watcher = watcher;
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         loop {
             interval.tick().await;
-            tick_count = tick_count.wrapping_add(1);
 
             let new_config = Config::load();
-            let new_index = watcher.check_reload(&new_config);
+            let new_index = if watcher.sources_changed(&new_config) {
+                match HistoryWatcher::new(&new_config) {
+                    Ok((w, idx)) => {
+                        tracing::info!("history sources changed; watcher rebuilt");
+                        watcher = w;
+                        Some(idx)
+                    }
+                    Err(e) => {
+                        tracing::warn!("watcher rebuild failed: {e}");
+                        watcher.check_reload(&new_config)
+                    }
+                }
+            } else {
+                watcher.check_reload(&new_config)
+            };
             let mut guard = reload_state.write().await;
             if let Some(idx) = new_index {
                 guard.history = Arc::new(idx);
             }
             guard.config = Arc::new(new_config);
-            drop(guard);
-
-            // Check log rotation every ~60s (30 ticks × 2s) — cheap stat call.
-            if tick_count.is_multiple_of(30) {
-                tab_core::logging::rotate_component("daemon");
-            }
         }
     });
 
@@ -151,17 +162,15 @@ where
 
     loop {
         line.clear();
-        let read_result =
-            tokio::time::timeout(READ_TIMEOUT, reader.read_until(b'\n', &mut line)).await;
-
-        let n = match read_result {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => {
-                tracing::debug!("read timeout, dropping connection");
-                return Ok(());
-            }
+        // `take` caps how much a single line can pull into memory; a plain
+        // `read_until` would buffer an endless newline-free stream in full
+        // before the length check ever ran.
+        let mut limited = reader.take((MAX_REQUEST_BYTES + 1) as u64);
+        let n = match limited.read_until(b'\n', &mut line).await {
+            Ok(n) => n,
+            Err(e) => return Err(e.into()),
         };
+        reader = limited.into_inner();
 
         if n == 0 {
             break;
@@ -202,10 +211,20 @@ where
         };
 
         let resp = crate::query::handle(req, &history, &config);
-        let json = serde_json::to_string(&resp)?;
-        writer.write_all(json.as_bytes()).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await?;
+        let mut json = serde_json::to_string(&resp)?;
+        json.push('\n');
+        let write = async {
+            writer.write_all(json.as_bytes()).await?;
+            writer.flush().await
+        };
+        match tokio::time::timeout(WRITE_TIMEOUT, write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                tracing::debug!("write timeout, dropping connection");
+                return Ok(());
+            }
+        }
     }
 
     Ok(())

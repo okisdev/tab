@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -28,21 +28,26 @@ struct State {
 }
 
 /// Bridge a sync UI to the daemon over a background thread. Provides a
-/// bounded `query` so the UI never freezes if the daemon stalls.
+/// bounded `query` so the UI never freezes if the daemon stalls. Requests
+/// and responses are paired by sequence number: the bridge thread talks to
+/// the daemon strictly in order, so it can tag each response with the id of
+/// the request it answered, and `query` discards replies to superseded
+/// requests instead of rendering them for newer input.
 struct DaemonBridge {
-    req_tx: mpsc::Sender<QueryRequest>,
-    resp_rx: mpsc::Receiver<QueryResponse>,
+    req_tx: mpsc::Sender<(u64, QueryRequest)>,
+    resp_rx: mpsc::Receiver<(u64, QueryResponse)>,
+    next_id: std::cell::Cell<u64>,
 }
 
 impl DaemonBridge {
     fn spawn() -> Result<Self> {
         let stream = ipc::connect_sync()?;
-        let (req_tx, req_rx) = mpsc::channel::<QueryRequest>();
-        let (resp_tx, resp_rx) = mpsc::channel::<QueryResponse>();
+        let (req_tx, req_rx) = mpsc::channel::<(u64, QueryRequest)>();
+        let (resp_tx, resp_rx) = mpsc::channel::<(u64, QueryResponse)>();
 
         thread::spawn(move || {
             let mut reader = BufReader::new(stream);
-            while let Ok(req) = req_rx.recv() {
+            while let Ok((id, req)) = req_rx.recv() {
                 let Ok(json) = serde_json::to_string(&req) else {
                     continue;
                 };
@@ -60,21 +65,35 @@ impl DaemonBridge {
                     break;
                 }
                 if let Ok(resp) = serde_json::from_str::<QueryResponse>(&line) {
-                    if resp_tx.send(resp).is_err() {
+                    if resp_tx.send((id, resp)).is_err() {
                         break;
                     }
                 }
             }
         });
 
-        Ok(Self { req_tx, resp_rx })
+        Ok(Self {
+            req_tx,
+            resp_rx,
+            next_id: std::cell::Cell::new(0),
+        })
     }
 
     fn query(&self, req: QueryRequest) -> Option<QueryResponse> {
-        // Drain stale responses (user typed faster than daemon replied).
+        let id = self.next_id.get() + 1;
+        self.next_id.set(id);
         while self.resp_rx.try_recv().is_ok() {}
-        self.req_tx.send(req).ok()?;
-        self.resp_rx.recv_timeout(DAEMON_TIMEOUT).ok()
+        self.req_tx.send((id, req)).ok()?;
+
+        let deadline = std::time::Instant::now() + DAEMON_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.resp_rx.recv_timeout(remaining) {
+                Ok((rid, resp)) if rid == id => return Some(resp),
+                Ok(_) => continue,
+                Err(_) => return None,
+            }
+        }
     }
 }
 
@@ -93,7 +112,7 @@ pub fn run(buffer: &str, cwd: &str) -> Result<Option<String>> {
 
     query_daemon(&bridge, &mut state);
 
-    let mut out = io::stderr();
+    let mut out = crate::term::tty_or_stderr();
     let _guard = TerminalGuard::enter()?;
 
     let result = event_loop(&mut out, &bridge, &mut state);
@@ -218,8 +237,11 @@ fn write_highlighted<W: Write>(
     let mut sorted: Vec<u32> = positions.to_vec();
     sorted.sort_unstable();
 
+    // `Attribute::Reset` emits SGR 0, which clears colors too — it must come
+    // before the color for that character, never after.
     for (i, ch) in text.chars().enumerate() {
         let is_match = sorted.binary_search(&(i as u32)).is_ok();
+        queue!(out, SetAttribute(Attribute::Reset))?;
         if selected && is_match {
             queue!(
                 out,
@@ -227,23 +249,11 @@ fn write_highlighted<W: Write>(
                 SetAttribute(Attribute::Bold)
             )?;
         } else if selected {
-            queue!(
-                out,
-                SetForegroundColor(Color::Grey),
-                SetAttribute(Attribute::Reset)
-            )?;
+            queue!(out, SetForegroundColor(Color::Grey))?;
         } else if is_match {
-            queue!(
-                out,
-                SetForegroundColor(Color::Yellow),
-                SetAttribute(Attribute::Reset)
-            )?;
+            queue!(out, SetForegroundColor(Color::Yellow))?;
         } else {
-            queue!(
-                out,
-                SetForegroundColor(Color::DarkGrey),
-                SetAttribute(Attribute::Reset)
-            )?;
+            queue!(out, SetForegroundColor(Color::DarkGrey))?;
         }
         queue!(out, Print(ch))?;
     }
@@ -285,10 +295,19 @@ fn query_daemon(bridge: &DaemonBridge, state: &mut State) {
         cwd: state.cwd.clone(),
         match_mode: String::new(),
     };
-    if let Some(resp) = bridge.query(req) {
-        state.candidates = resp.candidates;
-        if state.selected >= state.candidates.len() {
-            state.selected = state.candidates.len().saturating_sub(1);
+    match bridge.query(req) {
+        Some(resp) => {
+            state.candidates = resp.candidates;
+            if state.selected >= state.candidates.len() {
+                state.selected = state.candidates.len().saturating_sub(1);
+            }
+        }
+        // A stalled daemon must not leave candidates for older input on
+        // screen; accepting one of those would insert text unrelated to what
+        // the user is typing now.
+        None => {
+            state.candidates.clear();
+            state.selected = 0;
         }
     }
 }

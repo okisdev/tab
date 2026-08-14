@@ -11,7 +11,9 @@ if test -z "$__tab_bin"
 end
 
 function __tab_complete
-    set -l line (commandline)
+    # string collect keeps a multiline buffer intact; a bare (commandline)
+    # splits on newlines and "$line" would rejoin them with spaces.
+    set -l line (commandline | string collect)
     set -l selected ($__tab_bin complete --buffer "$line" --cwd (pwd) 2>/dev/null | string join \n)
     if test $status -eq 0 -a -n "$selected"
         commandline -r -- "$selected"

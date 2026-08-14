@@ -6,6 +6,22 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, ScrollUp},
 };
 
+/// Writer for interactive UI output. Prefers the controlling terminal so the
+/// UI stays visible even when the caller captures stdout and redirects stderr
+/// (every shell integration invokes `tab complete` inside `$(...)` with
+/// `2>/dev/null`). Falls back to stderr when no terminal is available.
+pub fn tty_or_stderr() -> Box<dyn Write> {
+    #[cfg(unix)]
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+        return Box::new(f);
+    }
+    #[cfg(windows)]
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+        return Box::new(f);
+    }
+    Box::new(std::io::stderr())
+}
+
 /// RAII guard that always leaves the terminal in a sane state (raw mode off,
 /// cursor visible) on `?` / panic / normal drop.
 pub struct TerminalGuard {
@@ -19,19 +35,22 @@ impl TerminalGuard {
         Ok(Self { show_cursor: false })
     }
 
-    /// Enable raw mode *and* hide the cursor. Drop restores both.
+    /// Enable raw mode *and* hide the cursor. Drop restores both. The guard is
+    /// constructed before the hide is written so a write failure still
+    /// disables raw mode on unwind.
     pub fn enter_hidden<W: Write>(out: &mut W) -> Result<Self> {
         enable_raw_mode()?;
+        let guard = Self { show_cursor: true };
         queue!(out, cursor::Hide)?;
         out.flush()?;
-        Ok(Self { show_cursor: true })
+        Ok(guard)
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if self.show_cursor {
-            let mut out = std::io::stderr();
+            let mut out = tty_or_stderr();
             let _ = queue!(out, cursor::Show);
             let _ = out.flush();
         }
@@ -89,5 +108,12 @@ mod tests {
     fn shortfall_saturates() {
         // cursor past viewport (shouldn't happen but must not panic)
         assert_eq!(scroll_shortfall(99, 30, 5), 5);
+    }
+
+    #[test]
+    fn tty_or_stderr_yields_a_writer() {
+        // Must never panic, terminal or not (CI has no tty).
+        let mut w = tty_or_stderr();
+        let _ = w.flush();
     }
 }

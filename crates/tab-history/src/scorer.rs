@@ -43,13 +43,14 @@ pub struct HistoryIndex {
 struct CommandMeta {
     command: String,
     command_lower: String,
+    ascii: bool,
     frequency: u32,
     last_used: i64,
 }
 
 impl HistoryIndex {
     pub fn from_entries(entries: &[HistoryEntry]) -> Self {
-        let mut freq_map: HashMap<String, (u32, i64)> = HashMap::with_capacity(entries.len());
+        let mut freq_map: HashMap<String, (u32, i64)> = HashMap::new();
 
         for entry in entries {
             if entry.command.len() > MAX_COMMAND_BYTES {
@@ -70,9 +71,11 @@ impl HistoryIndex {
             .into_iter()
             .map(|(command, (frequency, last_used))| {
                 let command_lower = command.to_ascii_lowercase();
+                let ascii = command.is_ascii();
                 CommandMeta {
                     command,
                     command_lower,
+                    ascii,
                     frequency,
                     last_used,
                 }
@@ -106,6 +109,7 @@ impl HistoryIndex {
 
         let is_prefix_mode = match_mode == "prefix";
         let query_lower = query.to_ascii_lowercase();
+        let query_ascii = query.is_ascii();
         let q_chars = query.chars().count().max(1);
         let sparse_cap = (q_chars * SPARSE_SPAN_FACTOR).max(SPARSE_SPAN_MIN);
 
@@ -142,7 +146,13 @@ impl HistoryIndex {
                 // Cheap pre-filter: if the query chars don't appear in order
                 // anywhere in command_lower, nucleo can't possibly match.
                 // Cuts ~50-70% of the candidate list for typical queries.
-                if !is_prefix && !contains_all_in_order(&cmd.command_lower, &query_lower) {
+                // ASCII-only: nucleo's Unicode normalization can equate chars
+                // (é/e) this byte-level check would wrongly reject.
+                if !is_prefix
+                    && query_ascii
+                    && cmd.ascii
+                    && !contains_all_in_order(&cmd.command_lower, &query_lower)
+                {
                     continue;
                 }
 
@@ -177,8 +187,15 @@ impl HistoryIndex {
             }
         });
 
-        prefix.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        fuzzy.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // Descending score, text as the tiebreak so equal scores don't leak
+        // hash-map iteration order into the result.
+        let by_score = |a: &(usize, f64, Vec<u32>), b: &(usize, f64, Vec<u32>)| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| self.commands[a.0].command.cmp(&self.commands[b.0].command))
+        };
+        take_top(&mut prefix, max_results, by_score);
+        take_top(&mut fuzzy, max_results, by_score);
 
         let mut out: Vec<Candidate> = Vec::with_capacity(max_results);
         for (i, score, positions) in prefix.into_iter().chain(fuzzy) {
@@ -204,8 +221,12 @@ impl HistoryIndex {
             .collect();
         // Reverse-chrono primary, frequency secondary — timestamp-less entries
         // (plain bash / PSReadLine) then fall back to most-used first.
-        indexed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
-        indexed.truncate(max_results);
+        let by_recency = |a: &(usize, i64, u32), b: &(usize, i64, u32)| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| self.commands[a.0].command.cmp(&self.commands[b.0].command))
+        };
+        take_top(&mut indexed, max_results, by_recency);
 
         indexed
             .into_iter()
@@ -217,6 +238,21 @@ impl HistoryIndex {
             })
             .collect()
     }
+}
+
+/// Keep the best `k` elements of `v` under `cmp`, sorted. Selects before
+/// sorting so a huge match set costs O(n + k log k) per keystroke instead of
+/// a full O(n log n) sort.
+fn take_top<T>(v: &mut Vec<T>, k: usize, mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering) {
+    if k == 0 {
+        v.clear();
+        return;
+    }
+    if v.len() > k {
+        v.select_nth_unstable_by(k - 1, &mut cmp);
+        v.truncate(k);
+    }
+    v.sort_by(cmp);
 }
 
 /// Walk `haystack` once, advancing a pointer into `needle`. Returns true iff
@@ -613,6 +649,35 @@ mod tests {
         let results = index.query("openssl", "", 10, "fuzzy");
         assert_eq!(results.len(), 1);
         assert!(results[0].text.starts_with("openssl "));
+    }
+
+    #[test]
+    fn ascii_query_still_matches_accented_command() {
+        // The byte-level prefilter must stand aside for non-ASCII commands so
+        // nucleo's normalization can equate é and e.
+        let entries = vec![HistoryEntry {
+            command: "open café-menu.txt".into(),
+            timestamp: 1700000000,
+            duration: 0,
+        }];
+        let index = HistoryIndex::from_entries(&entries);
+        let results = index.query("cafe", "", 10, "fuzzy");
+        assert_eq!(results.len(), 1, "normalization match must survive");
+    }
+
+    #[test]
+    fn take_top_keeps_best_k_sorted() {
+        let mut v = vec![3, 1, 4, 1, 5, 9, 2, 6];
+        take_top(&mut v, 3, |a, b| b.cmp(a));
+        assert_eq!(v, vec![9, 6, 5]);
+
+        let mut small = vec![2, 1];
+        take_top(&mut small, 10, |a, b| b.cmp(a));
+        assert_eq!(small, vec![2, 1]);
+
+        let mut zero = vec![1, 2];
+        take_top(&mut zero, 0, |a, b| b.cmp(a));
+        assert!(zero.is_empty());
     }
 
     // ── Cheap pre-filter ───────────────────────────────────────────────────

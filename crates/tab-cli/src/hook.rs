@@ -54,9 +54,15 @@ fn run_session() -> Result<()> {
             continue;
         }
 
+        // Reply with an empty line even for unparseable input so the
+        // request/response protocol stays in lockstep for the caller.
         let req_buffer = match serde_json::from_str::<QueryRequest>(trimmed) {
             Ok(req) => req.buffer,
-            Err(_) => continue,
+            Err(_) => {
+                stdout.write_all(b"\n")?;
+                stdout.flush()?;
+                continue;
+            }
         };
 
         {

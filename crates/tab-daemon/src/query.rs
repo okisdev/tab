@@ -5,8 +5,6 @@ use tab_core::{Candidate, CandidateSource, Config, QueryRequest, QueryResponse};
 
 use crate::context::CwdContext;
 
-const MAX_CANDIDATES: usize = 8;
-
 pub fn handle(
     req: QueryRequest,
     history: &Arc<tab_history::HistoryIndex>,
@@ -20,23 +18,32 @@ pub fn handle(
     let max = config.completion.max_results.clamp(1, 32);
 
     let ctx = CwdContext::detect_cached(&req.cwd);
-    let history_candidates = history.query(&req.buffer, &req.cwd, max, &match_mode);
-    let history_candidates = ctx.filter_history(history_candidates);
+    // Over-fetch before cwd filtering: the filters may strike any number of
+    // the top matches, and a menu truncated to `max` beforehand cannot be
+    // backfilled afterwards.
+    let fetch = max.saturating_mul(3).saturating_add(8);
+    let history_candidates = history.query(&req.buffer, &req.cwd, fetch, &match_mode);
+    let mut history_candidates = ctx.filter_history(history_candidates);
+    history_candidates.truncate(max);
+
+    let script_candidates = ctx.script_candidates(&req.buffer, max);
 
     // Scope history to the same verb the user typed; otherwise the fuzzy
     // scorer leaks unrelated matches like `claude mcp list` for `cd m`.
+    // Script candidates still participate: `bun d` should offer `bun dev`
+    // even though `bun` also takes file arguments.
     if crate::paths::is_path_command(&req.buffer) {
-        let path_candidates = crate::paths::query_paths(&req.buffer, &req.cwd, MAX_CANDIDATES);
+        let path_candidates = crate::paths::query_paths(&req.buffer, &req.cwd, max);
         let cmd_prefix = command_prefix(&req.buffer);
         let history_for_path: Vec<Candidate> = history_candidates
             .into_iter()
             .filter(|c| c.text.starts_with(&cmd_prefix))
             .collect();
-        let candidates = merge_path_history(path_candidates, history_for_path, max);
+        let path_history = merge_path_history(path_candidates, history_for_path, max);
+        let candidates = merge(script_candidates, path_history, max);
         return QueryResponse { candidates };
     }
 
-    let script_candidates = ctx.script_candidates(&req.buffer, MAX_CANDIDATES);
     let candidates = merge(script_candidates, history_candidates, max);
     QueryResponse { candidates }
 }

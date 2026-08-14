@@ -1,8 +1,8 @@
 //! Filter `docker compose` / `docker-compose` history by compose-file presence.
 
-use std::path::Path;
-
 use tab_core::Candidate;
+
+use crate::context::find_up;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Project {
@@ -10,35 +10,27 @@ pub enum Project {
     Compose,
 }
 
+/// Base compose files; an override file alone is not a runnable project.
 const COMPOSE_FILES: &[&str] = &[
     "compose.yaml",
     "compose.yml",
     "docker-compose.yaml",
     "docker-compose.yml",
-    "compose.override.yaml",
-    "compose.override.yml",
-    "docker-compose.override.yaml",
-    "docker-compose.override.yml",
 ];
 
+/// Docker compose searches parent directories for its file, so detection
+/// walks up as well.
 pub fn detect(cwd: &str) -> Project {
-    let dir = Path::new(cwd);
-    if COMPOSE_FILES.iter().any(|f| dir.join(f).is_file()) {
+    if find_up(cwd, COMPOSE_FILES).is_some() {
         Project::Compose
     } else {
         Project::NoCompose
     }
 }
 
-/// Subcommands that work without a compose file in cwd.
-const COMPOSE_ANYWHERE: &[&str] = &[
-    "version",
-    "--version",
-    "--help",
-    "-h",
-    "help",
-    "config", // `docker compose config` with -f path is fine; allow bare
-];
+/// Subcommands that work without a compose file in scope. Bare `config` is
+/// not among them: it fails exactly like `up` without a file.
+const COMPOSE_ANYWHERE: &[&str] = &["version", "--version", "--help", "-h", "help"];
 
 fn compose_verb(cmd: &str) -> Option<&str> {
     let rest = cmd
@@ -120,6 +112,13 @@ mod tests {
     }
 
     #[test]
+    fn override_alone_is_not_a_project() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("compose.override.yaml"), "services:\n").unwrap();
+        assert_eq!(detect(dir.path().to_str().unwrap()), Project::NoCompose);
+    }
+
+    #[test]
     fn verb_extraction() {
         assert_eq!(compose_verb("docker compose up -d"), Some("up"));
         assert_eq!(compose_verb("docker-compose logs -f"), Some("logs"));
@@ -157,7 +156,8 @@ mod tests {
         // kept (anywhere or explicit -f)
         assert!(texts.contains(&"docker compose version"));
         assert!(texts.contains(&"docker compose --help"));
-        assert!(texts.contains(&"docker compose config"));
+        // bare `config` needs a compose file just like `up`
+        assert!(!texts.contains(&"docker compose config"));
         assert!(texts.contains(&"docker compose -f prod.yaml up"));
         // untouched non-compose docker commands
         assert!(texts.contains(&"docker ps"));

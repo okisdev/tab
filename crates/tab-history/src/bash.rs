@@ -15,28 +15,60 @@ impl HistorySource for Bash {
     }
 }
 
+/// `#<epoch>` separator lines delimit entries when HISTTIMEFORMAT is in use;
+/// everything between two of them is one logical command (bash's `lithist`
+/// writes multiline bodies that way and reads them back joined). Lines seen
+/// before any timestamp fall back to one command per line.
 fn parse_str(content: &str) -> Vec<HistoryEntry> {
     let mut entries = Vec::new();
-    let mut pending_ts: Option<i64> = None;
+    let mut pending: Option<(i64, String)> = None;
+
+    let flush = |entries: &mut Vec<HistoryEntry>, pending: &mut Option<(i64, String)>| {
+        if let Some((ts, cmd)) = pending.take() {
+            if !cmd.trim().is_empty() {
+                entries.push(HistoryEntry {
+                    command: cmd,
+                    timestamp: ts,
+                    duration: 0,
+                });
+            }
+        }
+    };
 
     for line in content.lines() {
-        if let Some(rest) = line.strip_prefix('#') {
-            if let Ok(ts) = rest.trim().parse::<i64>() {
-                pending_ts = Some(ts);
-                continue;
-            }
+        if let Some(ts) = timestamp_of(line) {
+            flush(&mut entries, &mut pending);
+            pending = Some((ts, String::new()));
+            continue;
         }
         if line.trim().is_empty() {
             continue;
         }
-        entries.push(HistoryEntry {
-            command: line.to_string(),
-            timestamp: pending_ts.take().unwrap_or(0),
-            duration: 0,
-        });
+        match pending {
+            Some((_, ref mut cmd)) => {
+                if !cmd.is_empty() {
+                    cmd.push('\n');
+                }
+                cmd.push_str(line);
+            }
+            None => entries.push(HistoryEntry {
+                command: line.to_string(),
+                timestamp: 0,
+                duration: 0,
+            }),
+        }
     }
+    flush(&mut entries, &mut pending);
 
     entries
+}
+
+fn timestamp_of(line: &str) -> Option<i64> {
+    line.strip_prefix('#')?
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|t| *t > 0)
 }
 
 #[cfg(test)]
@@ -73,12 +105,15 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_only_consumed_by_next_command() {
-        let entries = parse_str("#1700000000\nls\ncd\n");
+    fn lines_between_timestamps_form_one_entry() {
+        // lithist: a multiline body between two timestamp markers is a single
+        // logical command, exactly as bash reads it back.
+        let entries = parse_str("#1700000000\nif true; then\necho hi\nfi\n#1700000100\nls\n");
         assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].command, "if true; then\necho hi\nfi");
         assert_eq!(entries[0].timestamp, 1700000000);
-        // Second command has no timestamp preceding it.
-        assert_eq!(entries[1].timestamp, 0);
+        assert_eq!(entries[1].command, "ls");
+        assert_eq!(entries[1].timestamp, 1700000100);
     }
 
     #[test]

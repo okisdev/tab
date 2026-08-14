@@ -35,7 +35,10 @@ pub fn launchd_plist(label: &str, daemon: &Path, log_dir: &Path) -> String {
         <string>{daemon}</string>
     </array>
     <key>RunAtLoad</key><true/>
-    <key>KeepAlive</key><true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key><false/>
+    </dict>
     <key>StandardOutPath</key><string>{log}/daemon-crash.log</string>
     <key>StandardErrorPath</key><string>{log}/daemon-crash.log</string>
     <key>ProcessType</key><string>Background</string>
@@ -49,21 +52,22 @@ pub fn launchd_plist(label: &str, daemon: &Path, log_dir: &Path) -> String {
 }
 
 pub fn systemd_unit(daemon: &Path) -> String {
+    // Quotes keep paths with spaces as one argv entry; `%` is a systemd
+    // specifier and must be doubled to stay literal.
+    let daemon = daemon.display().to_string().replace('%', "%%");
     format!(
         r#"[Unit]
 Description=tab autocomplete daemon
-After=default.target
 
 [Service]
 Type=simple
-ExecStart={daemon}
+ExecStart="{daemon}"
 Restart=on-failure
 RestartSec=2
 
 [Install]
 WantedBy=default.target
-"#,
-        daemon = daemon.display()
+"#
     )
 }
 
@@ -100,25 +104,29 @@ mod tests {
     #[test]
     fn launchd_plist_well_formed_xml() {
         let plist = launchd_plist(
-            "com.tab.daemon",
+            "com.okisdev.tab.daemon",
             Path::new("/usr/local/bin/tab-daemon"),
             Path::new("/var/log"),
         );
         assert!(plist.contains("<?xml version=\"1.0\""));
         assert!(plist.contains("<plist"));
         assert!(plist.contains("</plist>"));
-        assert!(plist.contains("<string>com.tab.daemon</string>"));
+        assert!(plist.contains("<string>com.okisdev.tab.daemon</string>"));
         assert!(plist.contains("<string>/usr/local/bin/tab-daemon</string>"));
         assert!(plist.contains("/var/log/daemon-crash.log"));
         assert!(plist.contains("<key>RunAtLoad</key><true/>"));
-        assert!(plist.contains("<key>KeepAlive</key><true/>"));
+        // Restart only on failure: the daemon exits 0 on purpose when another
+        // instance already holds the socket, and KeepAlive=true would make
+        // launchd respawn that clean exit until its throttle disables the job.
+        assert!(plist.contains("<key>SuccessfulExit</key><false/>"));
+        assert!(!plist.contains("<key>KeepAlive</key><true/>"));
     }
 
     #[test]
     fn launchd_plist_escapes_ampersand_in_path() {
         // Rare but legal on macOS.
         let daemon = PathBuf::from("/Users/me & you/tab-daemon");
-        let plist = launchd_plist("com.tab.daemon", &daemon, Path::new("/tmp"));
+        let plist = launchd_plist("com.okisdev.tab.daemon", &daemon, Path::new("/tmp"));
         assert!(
             plist.contains("/Users/me &amp; you/tab-daemon"),
             "plist should XML-escape `&`"
@@ -129,7 +137,7 @@ mod tests {
     #[test]
     fn launchd_plist_escapes_angle_brackets() {
         let daemon = PathBuf::from("/tmp/<weird>/tab-daemon");
-        let plist = launchd_plist("com.tab.daemon", &daemon, Path::new("/tmp"));
+        let plist = launchd_plist("com.okisdev.tab.daemon", &daemon, Path::new("/tmp"));
         assert!(plist.contains("/tmp/&lt;weird&gt;/tab-daemon"));
     }
 
@@ -139,9 +147,17 @@ mod tests {
         assert!(unit.contains("[Unit]"));
         assert!(unit.contains("[Service]"));
         assert!(unit.contains("[Install]"));
-        assert!(unit.contains("ExecStart=/home/u/.local/bin/tab-daemon"));
+        assert!(unit.contains("ExecStart=\"/home/u/.local/bin/tab-daemon\""));
         assert!(unit.contains("Restart=on-failure"));
         assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    fn systemd_unit_survives_spaces_and_percent() {
+        // systemd splits ExecStart on unquoted spaces and expands `%`
+        // specifiers; both must be neutralized.
+        let unit = systemd_unit(Path::new("/home/Jane Doe/%stuff/tab-daemon"));
+        assert!(unit.contains("ExecStart=\"/home/Jane Doe/%%stuff/tab-daemon\""));
     }
 
     #[test]

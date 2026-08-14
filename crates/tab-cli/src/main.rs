@@ -31,9 +31,10 @@ enum Commands {
 
     /// Interactive picker — print the selected text to stdout
     Complete {
-        #[arg(long)]
+        /// May legitimately start with `-` (e.g. a flag being typed).
+        #[arg(long, allow_hyphen_values = true)]
         buffer: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         cwd: String,
     },
 

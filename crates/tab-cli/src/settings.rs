@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::Write;
 
 use anyhow::Result;
 use crossterm::{
@@ -34,10 +34,20 @@ pub fn run() -> Result<()> {
                 0
             },
         },
-        Setting {
-            label: "Max results",
-            options: (4..=16).map(|n| n.to_string()).collect(),
-            selected: config.completion.max_results.clamp(4, 16) - 4,
+        {
+            // Keep a configured value outside the 4..=16 grid selectable so
+            // opening settings and saving never silently rewrites it.
+            let mut values: Vec<usize> = (4..=16).collect();
+            let current = config.completion.max_results.clamp(1, 32);
+            if !values.contains(&current) {
+                values.push(current);
+                values.sort_unstable();
+            }
+            Setting {
+                label: "Max results",
+                selected: values.iter().position(|v| *v == current).unwrap_or(0),
+                options: values.into_iter().map(|n| n.to_string()).collect(),
+            }
         },
         Setting {
             label: "Log level",
@@ -60,7 +70,7 @@ pub fn run() -> Result<()> {
         },
     ];
 
-    let mut out = io::stderr();
+    let mut out = crate::term::tty_or_stderr();
     let _guard = TerminalGuard::enter_hidden(&mut out)?;
 
     let total_lines: u16 = (settings.len() + 3) as u16;

@@ -4,16 +4,22 @@ on:
   push:
     tags:
       - "v*"
+  workflow_call:
+    inputs:
+      tag:
+        required: false
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-refs/tags/${{ github.ref_name }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -52,6 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag || github.ref_name }}
           fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
@@ -77,13 +84,13 @@ jobs:
         shell: bash
         run: |
           cd target/${{ matrix.target }}/release
-          tar czf ../../../tab_${GITHUB_REF_NAME}_${{ matrix.platform }}_${{ matrix.arch }}.tar.gz tab tab-daemon
+          tar czf "../../../tab_${TAG}_${{ matrix.platform }}_${{ matrix.arch }}.tar.gz" tab tab-daemon
 
       - name: Package (zip for windows)
         if: matrix.platform == 'windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path target\${{ matrix.target }}\release\tab.exe,target\${{ matrix.target }}\release\tab-daemon.exe -DestinationPath tab_${Env:GITHUB_REF_NAME}_windows_${{ matrix.arch }}.zip
+          Compress-Archive -Path target\${{ matrix.target }}\release\tab.exe,target\${{ matrix.target }}\release\tab-daemon.exe -DestinationPath tab_${Env:TAG}_windows_${{ matrix.arch }}.zip
 
       - uses: actions/upload-artifact@v4
         with:
@@ -98,6 +105,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag || github.ref_name }}
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
@@ -106,6 +114,7 @@ jobs:
         run: sha256sum tab_*.tar.gz tab_*.zip 2>/dev/null > checksums.txt
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: |
             tab_*.tar.gz
             tab_*.zip
@@ -117,17 +126,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
 
       - name: Generate Homebrew formula
         run: |
-          VERSION=${GITHUB_REF_NAME#v}
-          SHA_ARM64=$(sha256sum tab_${GITHUB_REF_NAME}_darwin_arm64.tar.gz | awk '{print $1}')
-          SHA_AMD64=$(sha256sum tab_${GITHUB_REF_NAME}_darwin_amd64.tar.gz | awk '{print $1}')
-          SHA_LINUX_AMD64=$(sha256sum tab_${GITHUB_REF_NAME}_linux_amd64.tar.gz | awk '{print $1}')
-          SHA_LINUX_ARM64=$(sha256sum tab_${GITHUB_REF_NAME}_linux_arm64.tar.gz | awk '{print $1}')
+          VERSION=${TAG#v}
+          SHA_ARM64=$(sha256sum "tab_${TAG}_darwin_arm64.tar.gz" | awk '{print $1}')
+          SHA_AMD64=$(sha256sum "tab_${TAG}_darwin_amd64.tar.gz" | awk '{print $1}')
+          SHA_LINUX_AMD64=$(sha256sum "tab_${TAG}_linux_amd64.tar.gz" | awk '{print $1}')
+          SHA_LINUX_ARM64=$(sha256sum "tab_${TAG}_linux_arm64.tar.gz" | awk '{print $1}')
 
           cat > tab.rb << FORMULA
           class Tab < Formula
@@ -138,20 +149,20 @@ jobs:
 
             on_macos do
               if Hardware::CPU.arm?
-                url "https://github.com/okisdev/tab/releases/download/${GITHUB_REF_NAME}/tab_${GITHUB_REF_NAME}_darwin_arm64.tar.gz"
+                url "https://github.com/okisdev/tab/releases/download/${TAG}/tab_${TAG}_darwin_arm64.tar.gz"
                 sha256 "${SHA_ARM64}"
               else
-                url "https://github.com/okisdev/tab/releases/download/${GITHUB_REF_NAME}/tab_${GITHUB_REF_NAME}_darwin_amd64.tar.gz"
+                url "https://github.com/okisdev/tab/releases/download/${TAG}/tab_${TAG}_darwin_amd64.tar.gz"
                 sha256 "${SHA_AMD64}"
               end
             end
 
             on_linux do
               if Hardware::CPU.arm?
-                url "https://github.com/okisdev/tab/releases/download/${GITHUB_REF_NAME}/tab_${GITHUB_REF_NAME}_linux_arm64.tar.gz"
+                url "https://github.com/okisdev/tab/releases/download/${TAG}/tab_${TAG}_linux_arm64.tar.gz"
                 sha256 "${SHA_LINUX_ARM64}"
               else
-                url "https://github.com/okisdev/tab/releases/download/${GITHUB_REF_NAME}/tab_${GITHUB_REF_NAME}_linux_amd64.tar.gz"
+                url "https://github.com/okisdev/tab/releases/download/${TAG}/tab_${TAG}_linux_amd64.tar.gz"
                 sha256 "${SHA_LINUX_AMD64}"
               end
             end
@@ -191,11 +202,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
-          git clone https://x-access-token:${GH_TOKEN}@github.com/okisdev/homebrew-tap.git tap
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/okisdev/homebrew-tap.git" tap
           cp tab.rb tap/Formula/tab.rb
           cd tap
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Formula/tab.rb
-          git commit -m "update tab to ${GITHUB_REF_NAME}" || echo "no change"
+          git commit -m "update tab to ${TAG}" || echo "no change"
           git push

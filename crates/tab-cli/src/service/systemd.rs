@@ -35,9 +35,15 @@ pub fn install(daemon_bin: &Path) -> Result<()> {
         }
     }
 
-    let _ = Command::new("systemctl")
+    match Command::new("systemctl")
         .args(["--user", "enable", UNIT_NAME])
-        .status();
+        .status()
+    {
+        Ok(s) if s.success() => {}
+        _ => eprintln!(
+            "warning: `systemctl --user enable {UNIT_NAME}` failed; the daemon will not auto-start after reboot"
+        ),
+    }
 
     let out = Command::new("systemctl")
         .args(["--user", "restart", UNIT_NAME])
@@ -89,12 +95,21 @@ pub fn status() -> Result<()> {
 }
 
 fn spawn_detached(daemon_bin: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
-    Command::new(daemon_bin)
-        .stdin(Stdio::null())
+    let mut cmd = Command::new(daemon_bin);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    // A new session detaches the daemon from the terminal so closing it does
+    // not deliver SIGHUP and kill the fallback-spawned daemon.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()?;
     println!("spawned tab-daemon (pid managed by OS, not by systemd)");
     Ok(())
 }

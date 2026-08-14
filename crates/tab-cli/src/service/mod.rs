@@ -105,6 +105,15 @@ pub fn uninstall() -> Result<()> {
         windows::uninstall()?;
     }
 
+    // A daemon the service manager failed to stop (or one spawned by the
+    // detached fallback) would otherwise outlive the uninstall.
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("pkill")
+            .args(["-x", "tab-daemon"])
+            .status();
+    }
+
     let dir = tab_core::paths::runtime_dir();
     if dir.exists() {
         let _ = std::fs::remove_dir_all(&dir);
