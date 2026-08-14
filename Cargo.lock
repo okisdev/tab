@@ -856,13 +856,12 @@ dependencies = [
  "crossterm",
  "dirs",
  "interprocess",
+ "libc",
  "serde_json",
  "tab-core",
  "tab-history",
- "tokio",
  "tracing",
  "tracing-subscriber",
- "whoami",
 ]
 
 [[package]]
@@ -890,7 +889,6 @@ dependencies = [
  "dirs",
  "interprocess",
  "nucleo-matcher",
- "serde",
  "serde_json",
  "tab-core",
  "tab-history",
@@ -907,7 +905,6 @@ dependencies = [
  "anyhow",
  "notify",
  "nucleo-matcher",
- "serde",
  "tab-core",
  "tempfile",
  "tracing",
