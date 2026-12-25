@@ -17,7 +17,7 @@ repository = "https://github.com/okisdev/tab"
 tab-core = { path = "crates/tab-core" }
 tab-history = { path = "crates/tab-history" }
 
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.8"
@@ -28,12 +28,21 @@ dirs = "6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 nucleo-matcher = "0.3"
-notify = "7"
 interprocess = { version = "2.2", features = ["tokio"] }
 crossterm = "0.28"
 whoami = "1"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+disallowed_methods = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
-strip = true
+strip = "symbols"

@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use tab_core::{Candidate, CandidateSource, Config, QueryRequest, QueryResponse};
 
@@ -7,8 +6,8 @@ use crate::context::CwdContext;
 
 pub fn handle(
     req: QueryRequest,
-    history: &Arc<tab_history::HistoryIndex>,
-    config: &Arc<Config>,
+    history: &tab_history::HistoryIndex,
+    config: &Config,
 ) -> QueryResponse {
     let match_mode = if req.match_mode.is_empty() {
         config.completion.match_mode.clone()

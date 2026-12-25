@@ -47,8 +47,7 @@ pub trait HistorySource {
 }
 
 /// Resolve the configured `(shell, path)` tuples regardless of whether the
-/// file currently exists. Used by the watcher to pick which parent dirs to
-/// monitor so newly-created history files are picked up live.
+/// file currently exists, so that [`crate::Stamp`] notices one created later.
 pub fn configured_sources(config: &Config) -> Vec<(ShellKind, PathBuf)> {
     let mut out = Vec::new();
 
@@ -99,7 +98,7 @@ pub fn load_all(config: &Config) -> Vec<HistoryEntry> {
         };
         match result {
             Ok(mut entries) => {
-                tracing::info!(
+                tracing::debug!(
                     "loaded {} entries from {} ({:?})",
                     entries.len(),
                     shell.as_str(),

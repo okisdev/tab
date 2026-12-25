@@ -1,12 +1,13 @@
 use anyhow::Result;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
 use interprocess::local_socket::tokio::prelude::*;
 use tab_core::{ipc, Config, QueryRequest};
-use tab_history::HistoryWatcher;
+use tab_history::{load_all, HistoryIndex, Stamp};
 
 /// Maximum bytes read from a single client request line. Above this we drop
 /// the connection — either a runaway client or an attacker.
@@ -25,52 +26,70 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 /// whenever the user isn't typing.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub struct DaemonState {
-    pub history: Arc<tab_history::HistoryIndex>,
-    pub config: Arc<Config>,
+/// One reading of the config and every history file it names.
+struct Loaded {
+    stamp: Stamp,
+    config: Config,
+    history: HistoryIndex,
+}
+
+impl Loaded {
+    fn read(config: Config) -> Self {
+        // Stamped before parsing, so a write in between reads as a change.
+        let stamp = Stamp::read(&config);
+        let entries = load_all(&config);
+        tracing::debug!("indexed {} history entries", entries.len());
+        Self {
+            stamp,
+            history: HistoryIndex::from_entries(&entries),
+            config,
+        }
+    }
+}
+
+struct Daemon {
+    loaded: RwLock<Arc<Loaded>>,
+    reloading: Arc<Semaphore>,
+}
+
+impl Daemon {
+    fn new(config: Config) -> Arc<Self> {
+        Arc::new(Self {
+            loaded: RwLock::new(Arc::new(Loaded::read(config))),
+            reloading: Arc::new(Semaphore::new(1)),
+        })
+    }
+
+    fn loaded(&self) -> Arc<Loaded> {
+        Arc::clone(&self.loaded.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Starts a reload when a file changed since `loaded` was read. Checking
+    /// on each query lets an idle daemon sleep, and the query that notices a
+    /// change is answered from the old index instead of waiting for the parse.
+    fn refresh(
+        self: &Arc<Self>,
+        loaded: &Loaded,
+        load: impl FnOnce() -> Config + Send + 'static,
+    ) -> Option<JoinHandle<()>> {
+        if Stamp::read(&loaded.config) == loaded.stamp {
+            return None;
+        }
+        let permit = Arc::clone(&self.reloading).try_acquire_owned().ok()?;
+        let daemon = Arc::clone(self);
+        Some(tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let next = Arc::new(Loaded::read(load()));
+            *daemon
+                .loaded
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = next;
+        }))
+    }
 }
 
 pub async fn run() -> Result<()> {
-    let config = Config::load();
-    let (watcher, history) = HistoryWatcher::new(&config)?;
-
-    let state = Arc::new(RwLock::new(DaemonState {
-        history: Arc::new(history),
-        config: Arc::new(config),
-    }));
-
-    // Reload loop: refresh config + index on disk changes, rebuilding the
-    // watcher when the configured source set itself changes.
-    let reload_state = Arc::clone(&state);
-    tokio::spawn(async move {
-        let mut watcher = watcher;
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
-        loop {
-            interval.tick().await;
-
-            let new_config = Config::load();
-            let new_index = if watcher.sources_changed(&new_config) {
-                match HistoryWatcher::new(&new_config) {
-                    Ok((w, idx)) => {
-                        tracing::info!("history sources changed; watcher rebuilt");
-                        watcher = w;
-                        Some(idx)
-                    }
-                    Err(e) => {
-                        tracing::warn!("watcher rebuild failed: {e}");
-                        watcher.check_reload(&new_config)
-                    }
-                }
-            } else {
-                watcher.check_reload(&new_config)
-            };
-            let mut guard = reload_state.write().await;
-            if let Some(idx) = new_index {
-                guard.history = Arc::new(idx);
-            }
-            guard.config = Arc::new(new_config);
-        }
-    });
+    let daemon = Daemon::new(Config::load());
 
     let listener = ipc::prepare_listener()?;
     tracing::info!("listening on local socket");
@@ -101,6 +120,10 @@ pub async fn run() -> Result<()> {
                         if accept_fail_streak > 50 {
                             anyhow::bail!("too many accept errors, exiting");
                         }
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "backs off a failing accept, which has no event to wait for"
+                        )]
                         tokio::time::sleep(accept_backoff).await;
                         accept_backoff = (accept_backoff * 2).min(Duration::from_secs(5));
                         continue;
@@ -116,10 +139,10 @@ pub async fn run() -> Result<()> {
                     }
                 };
 
-                let state = Arc::clone(&state);
+                let daemon = Arc::clone(&daemon);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = handle_connection(stream, state).await {
+                    if let Err(e) = handle_connection(stream, daemon).await {
                         tracing::debug!("connection ended: {e}");
                     }
                 });
@@ -150,7 +173,7 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn handle_connection<S>(stream: S, state: Arc<RwLock<DaemonState>>) -> Result<()>
+async fn handle_connection<S>(stream: S, daemon: Arc<Daemon>) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -203,14 +226,10 @@ where
             req.buffer = truncated;
         }
 
-        // Snapshot under read lock, release before CPU-heavy query so
-        // concurrent clients aren't serialised.
-        let (history, config) = {
-            let guard = state.read().await;
-            (Arc::clone(&guard.history), Arc::clone(&guard.config))
-        };
+        let loaded = daemon.loaded();
+        daemon.refresh(&loaded, Config::load);
 
-        let resp = crate::query::handle(req, &history, &config);
+        let resp = crate::query::handle(req, &loaded.history, &loaded.config);
         let mut json = serde_json::to_string(&resp)?;
         json.push('\n');
         let write = async {
@@ -228,4 +247,58 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use tab_core::config::HistoryConfig;
+
+    fn zsh_config(path: &Path) -> Config {
+        Config {
+            history: HistoryConfig {
+                sources: vec!["zsh".into()],
+                zsh_path: Some(path.to_path_buf()),
+                ..HistoryConfig::default()
+            },
+            ..Config::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_query_reloads_only_what_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let hist = dir.path().join("hist");
+        std::fs::write(&hist, ": 1:0;a\n").unwrap();
+        let config = zsh_config(&hist);
+        let daemon = Daemon::new(config.clone());
+
+        let loaded = daemon.loaded();
+        assert_eq!(loaded.history.entry_count(), 1);
+        assert!(daemon.refresh(&loaded, Config::default).is_none());
+
+        std::fs::write(&hist, ": 1:0;a\n: 2:0;b\n").unwrap();
+        let again = config.clone();
+        let reload = daemon.refresh(&loaded, move || again);
+        reload.expect("the file changed").await.unwrap();
+
+        let loaded = daemon.loaded();
+        assert_eq!(loaded.history.entry_count(), 2);
+        assert!(daemon.refresh(&loaded, Config::default).is_none());
+    }
+
+    #[tokio::test]
+    async fn one_reload_runs_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let hist = dir.path().join("hist");
+        let daemon = Daemon::new(zsh_config(&hist));
+        let loaded = daemon.loaded();
+        std::fs::write(&hist, ": 1:0;a\n").unwrap();
+
+        let running = Arc::clone(&daemon.reloading).try_acquire_owned().unwrap();
+        assert!(daemon.refresh(&loaded, Config::default).is_none());
+        drop(running);
+        assert!(daemon.refresh(&loaded, Config::default).is_some());
+    }
 }

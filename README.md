@@ -2,7 +2,7 @@
 
 cross-platform terminal autocomplete with fuzzy history matching. three-process split:
 
-- `tab-daemon` — long-lived background process. watches `~/.zsh_history` / `~/.bash_history` / fish history / PSReadLine history, indexes commands with a nucleo fuzzy matcher, and serves completion queries over a local socket (unix socket on macOS/linux, named pipe on windows).
+- `tab-daemon` — long-lived background process. reads `~/.zsh_history` / `~/.bash_history` / fish history / PSReadLine history, again whenever a query finds them changed, indexes commands with a nucleo fuzzy matcher, and serves completion queries over a local socket (unix socket on macOS/linux, named pipe on windows).
 - `tab hook` — per-shell coprocess that bridges stdin/stdout line protocol to the daemon.
 - `tab complete` — an interactive picker (invoked from a shell widget) for shells that can't render ghost text.
 
