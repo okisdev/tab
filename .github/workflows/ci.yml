@@ -15,17 +15,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check
-        run: cargo check --all
-
       - name: Clippy
-        run: cargo clippy --all -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --all
+        run: cargo test --workspace --locked
 
       - name: Format
         if: matrix.os == 'ubuntu-latest'
