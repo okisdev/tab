@@ -16,6 +16,10 @@ pub fn run_hook() -> Result<()> {
             Ok(()) => return Ok(()),
             Err(e) => {
                 tracing::warn!("hook session ended: {e}; retrying in {:?}", delay);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "retry backoff while the daemon is down"
+                )]
                 std::thread::sleep(delay);
                 delay = next_backoff(delay);
             }
@@ -137,6 +141,10 @@ fn connect_with_retry(max_attempts: u32) -> Result<interprocess::local_socket::S
                 if attempt == max_attempts {
                     anyhow::bail!("cannot connect to daemon: {e}");
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "retry pause while the daemon starts"
+                )]
                 std::thread::sleep(Duration::from_millis(500));
             }
         }

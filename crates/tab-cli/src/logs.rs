@@ -69,6 +69,10 @@ fn print_last_lines(path: &Path, lines: usize) -> Result<()> {
 
 /// `tail -F` equivalent — survives log rotation by reopening when the file
 /// shrinks (rename → new empty file) or disappears.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "polls like `tail -F`, and only while someone reads the log"
+)]
 fn follow_log(path: &Path) -> Result<()> {
     let (mut reader, mut pos) = open_and_seek_end(path)?;
 

@@ -79,8 +79,11 @@ impl CwdContext {
     /// (e.g. the keystrokes of an IME-committed phrase) shares one detection
     /// pass instead of redoing six file probes per keystroke.
     pub fn detect_cached(cwd: &str) -> Arc<Self> {
+        Self::detect_cached_at(cwd, Instant::now())
+    }
+
+    fn detect_cached_at(cwd: &str, now: Instant) -> Arc<Self> {
         let key = PathBuf::from(cwd);
-        let now = Instant::now();
         if let Ok(cache) = cache().lock() {
             if let Some((t, ctx)) = cache.get(&key) {
                 if now.duration_since(*t) < CACHE_TTL {
@@ -186,8 +189,9 @@ mod tests {
     fn detect_cached_returns_same_arc_within_ttl() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_str().unwrap();
-        let a = CwdContext::detect_cached(path);
-        let b = CwdContext::detect_cached(path);
+        let start = Instant::now();
+        let a = CwdContext::detect_cached_at(path, start);
+        let b = CwdContext::detect_cached_at(path, start + CACHE_TTL / 2);
         assert!(
             std::sync::Arc::ptr_eq(&a, &b),
             "second hit within TTL must return the cached Arc, not re-detect"
@@ -196,19 +200,17 @@ mod tests {
 
     #[test]
     fn detect_cached_invalidates_when_package_json_appears() {
-        // After TTL elapses, a freshly-created `package.json` is picked up.
-        // Use a longer-than-TTL sleep to avoid flakiness on slow CI.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_str().unwrap();
-        let before = CwdContext::detect_cached(path);
+        let start = Instant::now();
+        let before = CwdContext::detect_cached_at(path, start);
         assert!(matches!(before.pm, scripts::Project::NotNode));
         std::fs::write(
             dir.path().join("package.json"),
             r#"{"scripts":{"dev":"vite"}}"#,
         )
         .unwrap();
-        std::thread::sleep(CACHE_TTL + std::time::Duration::from_millis(100));
-        let after = CwdContext::detect_cached(path);
+        let after = CwdContext::detect_cached_at(path, start + CACHE_TTL);
         assert!(
             matches!(&after.pm, scripts::Project::Scripts(s) if s.iter().any(|n| n == "dev")),
             "post-TTL re-detect must observe the new package.json"

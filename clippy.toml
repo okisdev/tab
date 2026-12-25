@@ -1,0 +1,5 @@
+disallowed-methods = [
+  { path = "std::thread::sleep", reason = "wait on the event or the condition", allow-invalid = true },
+  { path = "tokio::time::sleep", reason = "wait on the event or the condition", allow-invalid = true },
+  { path = "tokio::time::interval", reason = "wait on the event or the condition", allow-invalid = true },
+]
